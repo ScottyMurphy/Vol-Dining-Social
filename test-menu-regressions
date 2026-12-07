@@ -1,0 +1,160 @@
+const assert = require("node:assert/strict");
+const { createRequire } = require("node:module");
+const path = require("node:path");
+const { after, test } = require("node:test");
+
+// Run with Node 22.18+ from the repo root, or pass the repo path as an argument.
+const root = path.resolve(process.argv[2] ?? __dirname);
+const fromBackend = createRequire(path.join(root, "backend", "package.json"));
+const axios = fromBackend("axios");
+const { getCurrentMeal } = fromBackend("./menus");
+const { scrapeMenu } = fromBackend("./scraper/utkDining");
+const { DINING_HALLS, getHallState } = require(
+  path.join(root, "frontend", "src", "lib", "mealPeriods.ts")
+);
+
+const originalTimeZone = process.env.TZ;
+process.env.TZ = "America/New_York";
+after(() => {
+  if (originalTimeZone === undefined) delete process.env.TZ;
+  else process.env.TZ = originalTimeZone;
+});
+
+const hallUrl = "https://dining.utk.edu/vendor/rocky-top-dining-hall/";
+const retailUrl = "https://dining.utk.edu/example-retail-menu/";
+
+function serveHtml(t, html) {
+  return t.mock.method(axios, "get", async () => ({ data: html }));
+}
+
+function hallHtml(data) {
+  const encoded = JSON.stringify(data)
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;");
+  return `<div id="sm-dynamic-menu" data-data="${encoded}"></div>`;
+}
+
+test("meal switches at 10:30 AM and 4:30 PM Eastern", (t) => {
+  const samples = [
+    ["2026-12-07T10:29:59-05:00", "breakfast"],
+    ["2026-12-07T10:30:00-05:00", "lunch"],
+    ["2026-12-07T16:29:59-05:00", "lunch"],
+    ["2026-12-07T16:30:00-05:00", "dinner"],
+    ["2026-07-06T16:29:59-04:00", "lunch"],
+    ["2026-07-06T16:30:00-04:00", "dinner"],
+  ];
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(samples[0][0]) });
+  for (const [time, expected] of samples) {
+    t.mock.timers.setTime(Date.parse(time));
+    assert.equal(getCurrentMeal(), expected, time);
+  }
+});
+
+test("hall status handles before opening, dinner cutover, and a closed weekend", () => {
+  const rockyTop = DINING_HALLS.find(({ id }) => id === "rocky-top");
+  const southernKitchen = DINING_HALLS.find(({ id }) => id === "southern-kitchen");
+
+  const beforeOpening = getHallState(rockyTop, new Date("2026-12-07T06:59:00-05:00"));
+  assert.equal(beforeOpening.open, false);
+  assert.deepEqual(beforeOpening.next, {
+    meal: "breakfast", start: 420, daysAway: 0, dayName: "Mon",
+  });
+
+  const dinner = getHallState(rockyTop, new Date("2026-12-07T16:30:00-05:00"));
+  assert.equal(dinner.open, true);
+  assert.equal(dinner.meal, "dinner");
+
+  const closed = getHallState(southernKitchen, new Date("2026-12-12T12:00:00-05:00"));
+  assert.equal(closed.open, false);
+  assert.deepEqual(closed.next, {
+    meal: "breakfast", start: 420, daysAway: 2, dayName: "Mon",
+  });
+});
+
+test("hall scraper groups dishes by meal and station and handles missing nutrition", async (t) => {
+  const fetchPage = serveHtml(t, hallHtml({
+    subLocations: {
+      grill: {
+        name: "Grill",
+        mealPeriods: {
+          lunch: {
+            name: "Lunch",
+            menuItems: [{
+              id: 1,
+              name: "Veggie Bowl",
+              nutrition: {
+                description: "Rice & vegetables",
+                primary_attributes: { calories: { value: "450" } },
+                dietary_attributes: {
+                  vegetarian: { value: "Y" },
+                  vegan: { value: "Y" },
+                },
+              },
+            }],
+          },
+          dinner: { name: "Dinner", menuItems: [{ id: 2, name: "Baked Potato" }] },
+        },
+      },
+      bakery: {
+        name: "Bakery",
+        mealPeriods: { lunch: { name: "Lunch", menuItems: [{ id: 3, name: "Roll" }] } },
+      },
+    },
+  }));
+
+  assert.deepEqual(await scrapeMenu(hallUrl), {
+    breakfast: [],
+    lunch: [
+      { id: 1, name: "Veggie Bowl", category: "Grill", calories: 450, description: "Rice & vegetables", dietary: ["V", "VE"] },
+      { id: 3, name: "Roll", category: "Bakery", calories: null, description: null, dietary: [] },
+    ],
+    dinner: [
+      { id: 2, name: "Baked Potato", category: "Grill", calories: null, description: null, dietary: [] },
+    ],
+  });
+  assert.deepEqual(fetchPage.mock.calls.map(({ arguments: args }) => args), [[hallUrl]]);
+});
+
+test("a valid hall page with no listed meals returns three empty menus", async (t) => {
+  serveHtml(t, hallHtml({ subLocations: {} }));
+  assert.deepEqual(await scrapeMenu(hallUrl), { breakfast: [], lunch: [], dinner: [] });
+});
+
+test("retail scraper reads price and labels and handles a page without prices", async (t) => {
+  const fetchPage = serveHtml(t, `
+    <h3>Entrees</h3>
+    <article><h5>Veggie Tacos (V, VE)</h5><p>Three tacos</p><span>$9.50</span></article>
+  `);
+  assert.deepEqual(await scrapeMenu(retailUrl), [
+    { category: "Entrees", name: "Veggie Tacos", description: "Three tacos", price: "$9.50", dietary: ["V", "VE"] },
+  ]);
+
+  fetchPage.mock.mockImplementation(async () => ({
+    data: "<h3>Sides</h3><article><h5>Chips</h5></article>",
+  }));
+  assert.deepEqual(await scrapeMenu(retailUrl), [
+    { category: "Sides", name: "Chips", description: "", price: null, dietary: [] },
+  ]);
+});
+
+test("scraper rejects missing, empty, or malformed hall data", async (t) => {
+  const fetchPage = serveHtml(t, "<main>No menu here</main>");
+  await assert.rejects(() => scrapeMenu(hallUrl), /menu data was not found/i);
+
+  fetchPage.mock.mockImplementation(async () => ({
+    data: '<div id="sm-dynamic-menu" data-data=""></div>',
+  }));
+  await assert.rejects(() => scrapeMenu(hallUrl), /menu data is empty/i);
+
+  fetchPage.mock.mockImplementation(async () => ({
+    data: '<div id="sm-dynamic-menu" data-data="{broken"></div>',
+  }));
+  await assert.rejects(() => scrapeMenu(hallUrl), /failed to parse dining hall menu data/i);
+});
+
+test("scraper passes upstream failures to its caller", async (t) => {
+  const offline = new Error("Dining site unavailable");
+  t.mock.method(axios, "get", async () => { throw offline; });
+  await assert.rejects(() => scrapeMenu(hallUrl), (error) => error === offline);
+  await assert.rejects(() => scrapeMenu(retailUrl), (error) => error === offline);
+});
