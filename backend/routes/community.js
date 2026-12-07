@@ -18,10 +18,31 @@ const MAX_POST_LENGTH = 280;
 const MAX_REPLY_LENGTH = 200;
 const HIDE_AT_REPORTS = 3; // hidden once this many different users report it
 const HIDE_AT_SCORE = -5;  // hidden once votes drop this low (Yik Yak rule)
+const SUBMISSION_WINDOW_MS = 60_000;
+const DAILY_SUBMISSION_WINDOW_MS = 24 * 60 * SUBMISSION_WINDOW_MS;
+const dailyRetryTime = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  second: "2-digit",
+  timeZoneName: "short",
+});
 
 // ---------- Database tables ----------
 // Created here (not in db.js) so the community feature lives in one file.
 db.exec(`
+  CREATE TABLE IF NOT EXISTS community_submission_attempts (
+    user_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS community_attempts_by_user_action
+    ON community_submission_attempts (user_id, action, attempted_at);
+  CREATE INDEX IF NOT EXISTS community_attempts_by_time
+    ON community_submission_attempts (attempted_at);
+
   CREATE TABLE IF NOT EXISTS community_posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -158,6 +179,54 @@ function requireUser(req, res, next) {
   }
 }
 
+const deleteExpiredAttempts = db.prepare(`
+  DELETE FROM community_submission_attempts WHERE attempted_at <= ?
+`);
+const getAttemptAtLimit = db.prepare(`
+  SELECT attempted_at
+  FROM community_submission_attempts
+  WHERE user_id = ? AND action = ? AND attempted_at > ?
+  ORDER BY attempted_at DESC
+  LIMIT 1 OFFSET ?
+`);
+const saveAttempt = db.prepare(`
+  INSERT INTO community_submission_attempts (user_id, action, attempted_at)
+  VALUES (?, ?, ?)
+`);
+
+function getRetryAt(userId, action, limit, windowMs, now) {
+  const attempt = getAttemptAtLimit.get(userId, action, now - windowMs, limit - 1);
+  return attempt ? attempt.attempted_at + windowMs : 0;
+}
+
+const reserveSubmission = db.transaction((userId, action, perMinute, perDay) => {
+  const now = Date.now();
+  deleteExpiredAttempts.run(now - DAILY_SUBMISSION_WINDOW_MS);
+  const minuteRetryAt = getRetryAt(userId, action, perMinute, SUBMISSION_WINDOW_MS, now);
+  const dailyRetryAt = getRetryAt(userId, action, perDay, DAILY_SUBMISSION_WINDOW_MS, now);
+  const retryAt = Math.max(minuteRetryAt, dailyRetryAt);
+  if (retryAt > now) {
+    return { retryAt, seconds: Math.ceil((retryAt - now) / 1000), daily: retryAt === dailyRetryAt };
+  }
+  saveAttempt.run(userId, action, now);
+  return null;
+});
+
+function limitSubmissions(action, { perMinute, perDay }) {
+  return (req, res, next) => {
+    const retry = reserveSubmission.immediate(req.userId, action, perMinute, perDay);
+    if (retry) {
+      const { retryAt, seconds, daily } = retry;
+      const error = daily
+        ? `Daily limit of ${perDay} ${action} reached. Try again at ${dailyRetryTime.format(retryAt)}.`
+        : `Too many ${action}. Try again in ${seconds} ${seconds === 1 ? "second" : "seconds"}.`;
+      res.set("Retry-After", String(seconds));
+      return res.status(429).json({ error });
+    }
+    return next();
+  };
+}
+
 // Checks text from the app. Returns an error message, or null if it's fine.
 function checkText(text, maxLength) {
   if (typeof text !== "string" || !text.trim()) return "Write something first";
@@ -286,6 +355,7 @@ const IMAGE_TYPES = [
 router.post(
   "/community/images",
   requireUser,
+  limitSubmissions("photo uploads", { perMinute: 8, perDay: 30 }),
   express.text({ type: "text/plain", limit: "12mb" }),
   (req, res) => {
     if (typeof req.body !== "string" || !req.body) {
@@ -319,7 +389,7 @@ router.get("/community/images/:id", (req, res) => {
 // A post needs text, a photo, or both. A poll needs text (the question)
 // and 2-4 options. dish is optional: { name, rating: "up" | "down" }, and
 // only allowed when the post is tagged with a dining hall.
-router.post("/community/posts", requireUser, (req, res) => {
+router.post("/community/posts", requireUser, limitSubmissions("posts", { perMinute: 3, perDay: 20 }), (req, res) => {
   const imageId = typeof req.body?.image === "string" ? req.body.image : null;
   const text = typeof req.body?.text === "string" ? req.body.text : "";
   const tag = req.body?.tag ?? null;
@@ -488,7 +558,7 @@ router.delete("/community/posts/:id", requireUser, (req, res) => {
 });
 
 // POST /api/community/posts/:id/replies   body: { text }
-router.post("/community/posts/:id/replies", requireUser, (req, res) => {
+router.post("/community/posts/:id/replies", requireUser, limitSubmissions("replies", { perMinute: 6, perDay: 50 }), (req, res) => {
   const post = getPost(Number(req.params.id), req.userId);
   if (!post || isHidden(post)) return res.status(404).json({ error: "Post not found" });
 
