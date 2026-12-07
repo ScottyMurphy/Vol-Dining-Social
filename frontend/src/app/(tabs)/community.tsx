@@ -75,6 +75,30 @@ function notify(title: string, message?: string) {
   }
 }
 
+function SubmissionAlert({ title, message, onDismiss }: {
+  title: string;
+  message: string;
+  onDismiss: () => void;
+}) {
+  return (
+    <View style={styles.submissionAlert}>
+      <Ionicons name="alert-circle-outline" size={21} color={COLORS.orangeText} />
+      <View accessibilityRole="alert" style={styles.submissionAlertContent}>
+        <Text style={styles.submissionAlertTitle}>{title}</Text>
+        <Text style={styles.submissionAlertMessage}>{message}</Text>
+      </View>
+      <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityLabel="Dismiss alert"
+        onPress={onDismiss}
+        style={styles.dismissSubmissionAlert}
+      >
+        <Ionicons name="close" size={18} color={COLORS.orangeText} />
+      </TouchableOpacity>
+    </View>
+  );
+}
+
 // "5m", "3h", "2d"
 function timeAgo(iso: string) {
   const minutes = Math.floor((Date.now() - Date.parse(iso)) / 60000);
@@ -445,6 +469,7 @@ function NewPostModal({
   const [tag, setTag] = useState<TagId | null>(null);
   const [pollOptions, setPollOptions] = useState<string[] | null>(null); // null = no poll
   const [posting, setPosting] = useState(false);
+  const [postError, setPostError] = useState<string | null>(null);
 
   // Optional dish rating. Only shown once the user taps "Add a dish rating".
   const [dishOpen, setDishOpen] = useState(false);
@@ -508,6 +533,7 @@ function NewPostModal({
   };
 
   const submit = async () => {
+    setPostError(null);
     setPosting(true);
     try {
       let image: string | undefined;
@@ -531,7 +557,9 @@ function NewPostModal({
       });
       onPosted(newPost);
     } catch (err) {
-      notify("Couldn't post", (err as Error).message);
+      const message = err instanceof Error ? err.message : "Something went wrong. Try again.";
+      if (Platform.OS === "web") setPostError(message);
+      else notify("Couldn't post", message);
       setPosting(false);
     }
   };
@@ -555,6 +583,10 @@ function NewPostModal({
             <Text style={styles.postButtonText}>{posting ? "Posting..." : "Post"}</Text>
           </TouchableOpacity>
         </View>
+
+        {postError !== null && (
+          <SubmissionAlert title="Couldn't post" message={postError} onDismiss={() => setPostError(null)} />
+        )}
 
         <ScrollView contentContainerStyle={styles.composeBody} keyboardShouldPersistTaps="handled">
           {/* Pick a dining hall tag (optional) */}
@@ -844,6 +876,7 @@ function PostThread({
   const [replies, setReplies] = useState<Reply[]>([]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [replyError, setReplyError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -893,13 +926,16 @@ function PostThread({
 
   const sendReply = async () => {
     if (!draft.trim()) return;
+    setReplyError(null);
     setSending(true);
     try {
       await api(`/community/posts/${postId}/replies`, { method: "POST", body: { text: draft } });
       setDraft("");
       await load();
     } catch (err) {
-      notify("Couldn't reply", (err as Error).message);
+      const message = err instanceof Error ? err.message : "Something went wrong. Try again.";
+      if (Platform.OS === "web") setReplyError(message);
+      else notify("Couldn't reply", message);
     } finally {
       setSending(false);
     }
@@ -991,6 +1027,9 @@ function PostThread({
         )}
 
         {/* Reply box at the bottom */}
+        {replyError !== null && (
+          <SubmissionAlert title="Couldn't reply" message={replyError} onDismiss={() => setReplyError(null)} />
+        )}
         <View style={styles.replyBar}>
           <TextInput
             style={styles.replyInput}
@@ -1015,6 +1054,41 @@ function PostThread({
 }
 
 const styles = StyleSheet.create({
+  submissionAlert: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginHorizontal: SPACING.screen,
+    marginVertical: 8,
+    paddingLeft: 12,
+    paddingRight: 4,
+    paddingVertical: 8,
+    backgroundColor: COLORS.orangeTint,
+    borderColor: COLORS.orangeBorder,
+    borderWidth: 1,
+    borderRadius: RADIUS.md,
+  },
+  submissionAlertContent: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  submissionAlertTitle: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: COLORS.orangeText,
+  },
+  submissionAlertMessage: {
+    fontSize: 14,
+    lineHeight: 20,
+    color: COLORS.textSecondary,
+  },
+  dismissSubmissionAlert: {
+    width: 40,
+    height: 40,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   container: {
     flex: 1,
     backgroundColor: COLORS.background,
