@@ -2,6 +2,14 @@ const express = require("express");
 const bcrypt = require("bcrypt");
 const db = require("../db");
 const jwt = require("jsonwebtoken");
+const rateLimit = require("express-rate-limit");
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit: 10, // 10 failed tries per IP per 15 min
+  skipSuccessfulRequests: true, // only failed attempts count
+  message: { error: "Too many attempts. Try again in 15 minutes." },
+});
 
 const router = express.Router();
 const preferenceOptions = {
@@ -57,7 +65,7 @@ function isUtkEmail(email) {
   return /^[^@\s]+@vols\.utk\.edu$/.test(email);
 }
 
-router.post("/signup", async (req, res) => {
+router.post("/signup", authLimiter, async (req, res) => {
   const email = normalizeEmail(req.body?.email);
   const password = req.body?.password;
 
@@ -84,7 +92,7 @@ router.post("/signup", async (req, res) => {
   res.status(201).json({ id: result.lastInsertRowid, email });
 });
 
-router.post("/login", async (req, res) => {
+router.post("/login", authLimiter, async (req, res) => {
   const email = normalizeEmail(req.body?.email);
   const password = req.body?.password;
 
