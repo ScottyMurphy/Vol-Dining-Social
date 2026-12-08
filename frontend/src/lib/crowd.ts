@@ -48,6 +48,10 @@ export function useCrowd(locationId: string) {
 
   useEffect(() => {
     void load();
+    const intervalId = setInterval(() => {
+      void load();
+    }, 60_000);
+    return () => clearInterval(intervalId);
   }, [load]);
 
   const report = useCallback(

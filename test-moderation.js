@@ -175,6 +175,14 @@ test("the word filter covers posts, replies, poll options, dish names, and revie
   expectStatus(await send("/reviews", undefined, { review: "Good service" }), 201);
 });
 
+test("the word filter catches common obfuscation", () => {
+  assert.equal(isBlockedWord("f u c k"), true);
+  assert.equal(isBlockedWord("f.u.c.k"), true);
+  assert.equal(isBlockedWord("f4ck"), true);
+  assert.equal(isBlockedWord("fuuuck"), true);
+  assert.equal(isBlockedWord("Lunch was pleasant"), false);
+});
+
 for (const type of ["post", "reply"]) {
   test(`${type} reports hide content from the reporter and require three unique reports to hide it from everyone`, async () => {
     const post = await createPost();
