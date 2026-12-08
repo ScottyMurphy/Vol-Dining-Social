@@ -1,6 +1,10 @@
 const express = require("express");
 const jwt = require("jsonwebtoken");
 const db = require("../db");
+const {
+  isCrowdReportingAllowed,
+  reconcileCrowdReportReset,
+} = require("../crowdSchedule");
 
 const router = express.Router();
 
@@ -35,6 +39,7 @@ function requireUser(req, res, next) {
 }
 
 router.get("/crowd/:locationId", requireUser, (req, res) => {
+  reconcileCrowdReportReset(db);
   const { locationId } = req.params;
   if (!locations.has(locationId)) {
     return res.status(404).json({ error: "Location not found" });
@@ -66,9 +71,14 @@ router.get("/crowd/:locationId", requireUser, (req, res) => {
 });
 
 router.post("/crowd/:locationId", requireUser, (req, res) => {
+  reconcileCrowdReportReset(db);
   const { locationId } = req.params;
   if (!locations.has(locationId)) {
     return res.status(404).json({ error: "Location not found" });
+  }
+
+  if (!isCrowdReportingAllowed(new Date())) {
+    return res.status(403).json({ error: "Crowd reports are closed from 10:30 PM to 7:00 AM Eastern Time" });
   }
 
   const { level } = req.body;

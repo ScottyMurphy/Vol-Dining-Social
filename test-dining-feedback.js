@@ -11,6 +11,12 @@ const backend = path.resolve(process.argv[2] ?? __dirname, "backend");
 const backendRequire = require("node:module").createRequire(path.join(backend, "package.json"));
 const express = backendRequire("express");
 const jwt = backendRequire("jsonwebtoken");
+const {
+  getMostRecentResetKey,
+  getNextResetTimestamp,
+  isCrowdReportingAllowed,
+  reconcileCrowdReportReset,
+} = backendRequire("./crowdSchedule");
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vol-dining-feedback-"));
 const originalDirectory = process.cwd();
@@ -102,8 +108,10 @@ const stokelyReviews = "/reviews/stokely";
 const emptyCrowd = { level: null, reportCount: 0, myLevel: null, updatedAt: null };
 const emptyReviews = { averageCleanliness: null, averageService: null, reviewCount: 0, myReview: null };
 
-beforeEach(() => {
+beforeEach((t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 8, 17) });
   db.exec("DELETE FROM crowd_reports; DELETE FROM dining_hall_reviews;");
+  db.prepare("DELETE FROM crowd_reset_state").run();
 });
 
 test("crowd reports average across accounts and editing a report keeps the count", async () => {
@@ -173,6 +181,45 @@ test("crowd reports reject unknown halls and invalid levels", async () => {
   assert.deepEqual(expectStatus(await get(rockyCrowd, token), 200), emptyCrowd);
 });
 
+test("crowd reporting closes at 10:30 PM and reopens at 7:00 AM Eastern", async (t) => {
+  const { token } = account();
+  t.mock.timers.setTime(Date.UTC(2026, 11, 8, 12, 0));
+  expectStatus(await send(rockyCrowd, token, { level: "low" }), 201);
+
+  t.mock.timers.setTime(Date.UTC(2026, 11, 9, 3, 29));
+  assert.equal(isCrowdReportingAllowed(new Date()), true);
+  expectStatus(await send(rockyCrowd, token, { level: "high" }), 201);
+
+  t.mock.timers.setTime(Date.UTC(2026, 11, 9, 3, 30));
+  assert.equal(isCrowdReportingAllowed(new Date()), false);
+  expectStatus(await send(rockyCrowd, token, { level: "very-high" }), 403);
+
+  t.mock.timers.setTime(Date.UTC(2026, 11, 9, 12, 0));
+  assert.equal(isCrowdReportingAllowed(new Date()), true);
+
+  assert.equal(isCrowdReportingAllowed(new Date("2026-07-08T10:59:00.000Z")), false);
+  assert.equal(isCrowdReportingAllowed(new Date("2026-07-08T11:00:00.000Z")), true);
+  assert.equal(isCrowdReportingAllowed(new Date("2026-07-09T02:29:00.000Z")), true);
+  assert.equal(isCrowdReportingAllowed(new Date("2026-07-09T02:30:00.000Z")), false);
+});
+
+test("crowd reports are cleared at the reset and on startup after a missed reset", async (t) => {
+  const { token } = account();
+  expectStatus(await send(rockyCrowd, token, { level: "medium" }), 201);
+  assert.equal(getMostRecentResetKey(new Date("2026-12-09T03:29:59.000Z")), "2026-12-07");
+  assert.equal(getMostRecentResetKey(new Date("2026-12-09T03:30:00.000Z")), "2026-12-08");
+
+  const resetTime = new Date("2026-12-09T03:30:00.000Z");
+  assert.equal(getNextResetTimestamp(new Date("2026-12-08T17:00:00.000Z")), resetTime.getTime());
+  assert.equal(reconcileCrowdReportReset(db, resetTime), true);
+  assert.deepEqual(expectStatus(await get(rockyCrowd, token), 200), emptyCrowd);
+
+  expectStatus(await send(rockyCrowd, token, { level: "high" }), 201);
+  const nextDay = new Date("2026-12-10T12:00:00.000Z");
+  assert.equal(reconcileCrowdReportReset(db, nextDay), true);
+  assert.deepEqual(expectStatus(await get(rockyCrowd, token), 200), emptyCrowd);
+});
+
 test("rating averages are independent, edits replace prior ratings, and halls stay separate", async () => {
   const first = account().token;
   const second = account().token;
@@ -201,6 +248,32 @@ test("rating averages are independent, edits replace prior ratings, and halls st
   expectStatus(await send(stokelyReviews, first, { cleanliness: 5, service: 4 }), 201);
   assert.equal(expectStatus(await get(stokelyReviews, first), 200).reviewCount, 1);
   assert.deepEqual(expectStatus(await get(rockyReviews, first), 200), updated);
+});
+
+test("dining hall ratings expire 48 hours after their most recent submission", async () => {
+  const expired = account();
+  const recent = account();
+  expectStatus(await send(rockyReviews, expired.token, { cleanliness: 5, service: 5 }), 201);
+  expectStatus(await send(rockyReviews, recent.token, { cleanliness: 3, service: 4 }), 201);
+
+  const ageReview = db.prepare(`
+    UPDATE dining_hall_reviews
+    SET submitted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)
+    WHERE location_id = 'rocky-top' AND user_id = ?
+  `);
+  ageReview.run("-49 hours", expired.id);
+  ageReview.run("-47 hours", recent.id);
+
+  assert.deepEqual(expectStatus(await get(rockyReviews, expired.token), 200), {
+    averageCleanliness: 3,
+    averageService: 4,
+    reviewCount: 1,
+    myReview: null,
+  });
+  assert.equal(
+    db.prepare("SELECT COUNT(*) AS count FROM dining_hall_reviews WHERE user_id = ?").get(expired.id).count,
+    0
+  );
 });
 
 test("ratings reject unknown halls, missing scores, and values outside the integer 1–5 range", async () => {

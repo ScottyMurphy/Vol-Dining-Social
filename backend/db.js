@@ -22,6 +22,13 @@ db.exec(`
 `);
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS crowd_reset_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    reset_date TEXT NOT NULL
+  )
+`);
+
+db.exec(`
   CREATE TABLE IF NOT EXISTS dining_hall_reviews (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     location_id TEXT NOT NULL,

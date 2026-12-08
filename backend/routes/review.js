@@ -2,6 +2,7 @@ const express = require("express");
 const jwt = require("jsonwebtoken");
 const db = require("../db");
 const containsBadWords = require("../badwordsReviewer");
+const { removeExpiredReviews } = require("../reviewRetention");
 
 const router = express.Router();
 const locations = new Set(["rocky-top", "stokely", "southern-kitchen"]);
@@ -34,6 +35,7 @@ function requireUser(req, res, next) {
 }
 
 function getReviewSummary(locationId, userId) {
+  removeExpiredReviews(db);
   const summary = db
     .prepare(`
       SELECT AVG(cleanliness) AS average_cleanliness,
@@ -41,6 +43,7 @@ function getReviewSummary(locationId, userId) {
              COUNT(*) AS review_count
       FROM dining_hall_reviews
       WHERE location_id = ?
+        AND julianday(submitted_at) >= julianday('now', '-2 days')
     `)
     .get(locationId);
   const ownReview = db
@@ -48,6 +51,7 @@ function getReviewSummary(locationId, userId) {
       SELECT cleanliness, service
       FROM dining_hall_reviews
       WHERE location_id = ? AND user_id = ?
+        AND julianday(submitted_at) >= julianday('now', '-2 days')
     `)
     .get(locationId, userId);
 

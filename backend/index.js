@@ -2,6 +2,9 @@ require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
+const db = require("./db");
+const { startCrowdReportResetScheduler } = require("./crowdSchedule");
+const { startReviewCleanupScheduler } = require("./reviewRetention");
 
 const authRoutes = require("./routes/auth");
 const crowdRoutes = require("./routes/crowd");
@@ -20,6 +23,9 @@ const {
 } = require("./menus");
 
 const app = express();
+
+startCrowdReportResetScheduler(db);
+startReviewCleanupScheduler(db);
 
 app.use(cors());
 app.use(express.json());
